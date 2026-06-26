@@ -1,0 +1,100 @@
+//@version=6
+indicator("15M Naked Trading — Trigger Candles [Iter 1]", shorttitle = "Naked Triggers", overlay = true, max_boxes_count = 500)
+
+// =============================================================================
+//  15M NAKED TRADING STRATEGY  —  ITERATION 1
+//  -----------------------------------------------------------------------------
+//  Goal of this iteration: IDENTIFY every "trigger candle" and draw a box around
+//  it. Nothing else yet.
+//
+//  A trigger candle = a small-bodied candle with ONE dominant wick that is at
+//  least N times the size of the body.
+//      - Dominant wick at the BOTTOM  -> potential LONG  (hammer / bullish pin bar)
+//      - Dominant wick at the TOP     -> potential SHORT (shooting star / bearish pin bar)
+//
+//  NOT in this iteration (coming next): the "room to the left" filter, entries,
+//  targets, alerts. This step only flags the candle SHAPE so we can eyeball that
+//  detection is correct.
+//
+//  All thresholds are inputs so you can tune them on the chart.
+// =============================================================================
+
+
+// -----------------------------------------------------------------------------
+//  INPUTS — DETECTION
+// -----------------------------------------------------------------------------
+GRP_DET        = "Trigger Candle Detection"
+wickBodyMult   = input.float(3.0, "Min wick : body ratio", minval = 0.1, step = 0.1, group = GRP_DET, tooltip = "The dominant (long) wick must be at least this many times the candle body. Your strategy default is 3.")
+useOppFilter   = input.bool(true, "Filter opposite (small) wick", group = GRP_DET, tooltip = "Rejects long-legged dojis (big wicks on BOTH sides) so only CLEAN hammers / pin bars are flagged. Measured relative to the dominant wick, so it is doji-safe.")
+maxOppWickFrac = input.float(0.5, "Max opposite wick : dominant wick", minval = 0.0, maxval = 1.0, step = 0.05, group = GRP_DET, tooltip = "When the filter is on, the small (opposite) wick may be at most this fraction of the dominant wick. Lower = stricter / cleaner pins.")
+minTailFrac    = input.float(0.6, "Min dominant wick : candle range", minval = 0.1, maxval = 1.0, step = 0.05, group = GRP_DET, tooltip = "The dominant wick must be at least this fraction of the FULL range (high-low). A doji-safe floor: stops tiny indecision candles being flagged just because their wick happens to beat the body. Lower = looser.")
+useAtrFloor    = input.bool(true, "Require minimum size (ATR floor)", group = GRP_DET, tooltip = "Ignore absolutely-tiny candles whose wick is small in real terms even if the shape ratios pass (noise in dead/illiquid sessions).")
+atrMult        = input.float(0.5, "Min dominant wick : ATR", minval = 0.0, step = 0.1, group = GRP_DET, tooltip = "When the ATR floor is on, the dominant wick must be at least this multiple of ATR.")
+atrLen         = input.int(14, "ATR length", minval = 1, group = GRP_DET)
+detectLong     = input.bool(true, "Detect LONG triggers (bottom wick)", group = GRP_DET)
+detectShort    = input.bool(true, "Detect SHORT triggers (top wick)", group = GRP_DET)
+onlyConfirmed  = input.bool(true, "Only closed candles (no repaint)", group = GRP_DET, tooltip = "Evaluate a candle only once it has CLOSED, so boxes never flicker / repaint on the live bar.")
+
+
+// -----------------------------------------------------------------------------
+//  INPUTS — STYLE
+// -----------------------------------------------------------------------------
+GRP_STY     = "Box Style"
+boxExtend   = input.int(1, "Box width (bars each side)", minval = 1, maxval = 5, group = GRP_STY, tooltip = "Bars the box extends left & right of the trigger candle. 1 = a tight box centred on the candle (~2 bars wide). A 0-width box would be invisible, so the minimum is 1.")
+borderWidth = input.int(2, "Border width", minval = 1, maxval = 5, group = GRP_STY)
+longBorder  = input.color(color.green, "Long  border / fill", inline = "long", group = GRP_STY)
+longFill    = input.color(color.new(color.green, 82), "", inline = "long", group = GRP_STY)
+shortBorder = input.color(color.red, "Short border / fill", inline = "short", group = GRP_STY)
+shortFill   = input.color(color.new(color.red, 82), "", inline = "short", group = GRP_STY)
+
+
+// -----------------------------------------------------------------------------
+//  CANDLE GEOMETRY
+//  body / upper wick / lower wick are all >= 0 by construction.
+// -----------------------------------------------------------------------------
+body      = math.abs(close - open)
+upperWick = high - math.max(open, close)
+lowerWick = math.min(open, close) - low
+rng       = high - low
+atr       = ta.atr(atrLen)   // computed at global scope (v6 short-circuit rule)
+
+
+// -----------------------------------------------------------------------------
+//  TRIGGER LOGIC
+//  Note: comparisons use MULTIPLICATION (wick >= mult * body), never division,
+//  so a near-zero-body doji can't blow up the ratio test. The opposite-wick
+//  filter is what discards long-legged dojis (large wicks on both sides).
+// -----------------------------------------------------------------------------
+
+// LONG  -> dominant LOWER wick + small body + small upper wick + real size
+bullBody  = lowerWick >= wickBodyMult * body
+bullClean = useOppFilter ? (upperWick <= maxOppWickFrac * lowerWick) : (lowerWick > upperWick)
+bullTail  = rng > 0 and lowerWick >= minTailFrac * rng
+bullSize  = not useAtrFloor or na(atr) or lowerWick >= atrMult * atr
+isLong    = detectLong and bullBody and bullClean and bullTail and bullSize
+
+// SHORT -> dominant UPPER wick + small body + small lower wick + real size
+bearBody  = upperWick >= wickBodyMult * body
+bearClean = useOppFilter ? (lowerWick <= maxOppWickFrac * upperWick) : (upperWick > lowerWick)
+bearTail  = rng > 0 and upperWick >= minTailFrac * rng
+bearSize  = not useAtrFloor or na(atr) or upperWick >= atrMult * atr
+isShort   = detectShort and bearBody and bearClean and bearTail and bearSize
+
+// Only act on a candle once it is final (prevents live-bar repaint).
+confirmOk = not onlyConfirmed or barstate.isconfirmed
+drawLong  = isLong  and confirmOk
+drawShort = isShort and confirmOk
+
+
+// -----------------------------------------------------------------------------
+//  DRAW THE BOXES
+//  top = high (upper edge), bottom = low (lower edge). With xloc.bar_index the
+//  x-coords are bar indices and snap to bar centres, so extending 1 bar each
+//  side wraps the single candle. max_boxes_count caps retained boxes at 500
+//  (oldest auto-deleted on very long histories).
+// -----------------------------------------------------------------------------
+if drawLong
+    box.new(left = bar_index - boxExtend, top = high, right = bar_index + boxExtend, bottom = low, xloc = xloc.bar_index, border_color = longBorder, border_width = borderWidth, bgcolor = longFill)
+
+if drawShort
+    box.new(left = bar_index - boxExtend, top = high, right = bar_index + boxExtend, bottom = low, xloc = xloc.bar_index, border_color = shortBorder, border_width = borderWidth, bgcolor = shortFill)
