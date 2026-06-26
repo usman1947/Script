@@ -1,27 +1,31 @@
 //@version=6
-indicator("15M Naked Trading — Trigger Candles [Iter 1]", shorttitle = "Naked Triggers", overlay = true, max_boxes_count = 500)
+indicator("15M Naked Trading — Trigger Candles [Iter 2]", shorttitle = "Naked Triggers", overlay = true, max_boxes_count = 500)
 
 // =============================================================================
-//  15M NAKED TRADING STRATEGY  —  ITERATION 1
+//  15M NAKED TRADING STRATEGY  —  ITERATIONS 1 + 2
 //  -----------------------------------------------------------------------------
-//  Goal of this iteration: IDENTIFY every "trigger candle" and draw a box around
-//  it. Nothing else yet.
+//  Iter 1: IDENTIFY "trigger candles" (shape) and draw a box around each.
+//  Iter 2: filter those triggers by "ROOM TO THE LEFT" — only keep the ones whose
+//          rejection wick pokes into clear space (where the prior N candles have
+//          NOT traded), with at least half the wick in that clear space.
 //
 //  A trigger candle = a small-bodied candle with ONE dominant wick that is at
 //  least N times the size of the body.
 //      - Dominant wick at the BOTTOM  -> potential LONG  (hammer / bullish pin bar)
 //      - Dominant wick at the TOP     -> potential SHORT (shooting star / bearish pin bar)
 //
-//  NOT in this iteration (coming next): the "room to the left" filter, entries,
-//  targets, alerts. This step only flags the candle SHAPE so we can eyeball that
-//  detection is correct.
+//  ROOM: looking left over `roomLookback` candles, the wick must extend beyond
+//        their extreme (low for a hammer / high for a star) by >= `minRoomFrac`
+//        of the wick's length. Rejected (no-room) triggers can be shown in grey.
+//
+//  NOT yet (later iterations): entries, targets/stops, alerts.
 //
 //  All thresholds are inputs so you can tune them on the chart.
 // =============================================================================
 
 
 // -----------------------------------------------------------------------------
-//  INPUTS — DETECTION
+//  INPUTS — DETECTION (shape)
 // -----------------------------------------------------------------------------
 GRP_DET        = "Trigger Candle Detection"
 wickBodyMult   = input.float(3.0, "Min wick : body ratio", minval = 0.1, step = 0.1, group = GRP_DET, tooltip = "The dominant (long) wick must be at least this many times the candle body. Your strategy default is 3.")
@@ -34,6 +38,19 @@ atrLen         = input.int(14, "ATR length", minval = 1, group = GRP_DET)
 detectLong     = input.bool(true, "Detect LONG triggers (bottom wick)", group = GRP_DET)
 detectShort    = input.bool(true, "Detect SHORT triggers (top wick)", group = GRP_DET)
 onlyConfirmed  = input.bool(true, "Only closed candles (no repaint)", group = GRP_DET, tooltip = "Evaluate a candle only once it has CLOSED, so boxes never flicker / repaint on the live bar.")
+
+
+// -----------------------------------------------------------------------------
+//  INPUTS — ROOM TO THE LEFT
+// -----------------------------------------------------------------------------
+GRP_ROOM      = "Room to the Left"
+useRoomFilter = input.bool(true, "Require room to the left", group = GRP_ROOM, tooltip = "Only keep triggers whose rejection wick poked into clear space to the LEFT (where recent candles have not traded). Turn OFF to fall back to iteration-1 shape-only detection.")
+roomLookback  = input.int(5, "Room lookback (candles)", minval = 1, group = GRP_ROOM, tooltip = "How many candles to the left must be clear. Your rule of thumb is 5 — the wick must beat the extreme of the last 5 candles.")
+minRoomFrac   = input.float(0.5, "Min wick fraction in the room", minval = 0.0, maxval = 1.0, step = 0.05, group = GRP_ROOM, tooltip = "How much of the dominant wick must sit BEYOND the prior candles' extreme. 0.5 = at least half the wick is in clear space (your rule).")
+roomBoundary  = input.string("Bodies (open / close)", "Prior-candle boundary", options = ["Bodies (open / close)", "Wicks (high / low)"], group = GRP_ROOM, tooltip = "What counts as 'price has been here' to the left.\nBodies (default) = looser: only prior bodies (open/close) block room; prior wicks / stop-runs do NOT. Best for catching reversal flushes that probe below recent lows.\nWicks = strict: prior shadows also block room. Switch to this if too many triggers inside clearly congested zones are passing.")
+showRejected  = input.bool(true, "Show rejected (no-room) triggers", group = GRP_ROOM, tooltip = "Draw shape-valid triggers that FAILED the room filter as a muted grey dashed box, so you can eyeball the filter's decisions while testing. These also count toward the 500-box cap.")
+rejBorder     = input.color(color.new(color.gray, 35), "Rejected border / fill", inline = "rej", group = GRP_ROOM)
+rejFill       = input.color(color.new(color.gray, 90), "", inline = "rej", group = GRP_ROOM)
 
 
 // -----------------------------------------------------------------------------
@@ -60,41 +77,80 @@ atr       = ta.atr(atrLen)   // computed at global scope (v6 short-circuit rule)
 
 
 // -----------------------------------------------------------------------------
-//  TRIGGER LOGIC
-//  Note: comparisons use MULTIPLICATION (wick >= mult * body), never division,
-//  so a near-zero-body doji can't blow up the ratio test. The opposite-wick
-//  filter is what discards long-legged dojis (large wicks on both sides).
+//  STEP 1 — CANDLE SHAPE  (iteration 1)
+//  Comparisons use MULTIPLICATION (wick >= mult * body), never division, so a
+//  near-zero-body doji can't blow up the ratio test. The opposite-wick filter
+//  discards long-legged dojis; the tail + ATR floors discard tiny noise.
 // -----------------------------------------------------------------------------
-
 // LONG  -> dominant LOWER wick + small body + small upper wick + real size
-bullBody  = lowerWick >= wickBodyMult * body
-bullClean = useOppFilter ? (upperWick <= maxOppWickFrac * lowerWick) : (lowerWick > upperWick)
-bullTail  = rng > 0 and lowerWick >= minTailFrac * rng
-bullSize  = not useAtrFloor or na(atr) or lowerWick >= atrMult * atr
-isLong    = detectLong and bullBody and bullClean and bullTail and bullSize
+bullBody   = lowerWick >= wickBodyMult * body
+bullClean  = useOppFilter ? (upperWick <= maxOppWickFrac * lowerWick) : (lowerWick > upperWick)
+bullTail   = rng > 0 and lowerWick >= minTailFrac * rng
+bullSize   = not useAtrFloor or na(atr) or lowerWick >= atrMult * atr
+shapeLong  = detectLong and bullBody and bullClean and bullTail and bullSize
 
 // SHORT -> dominant UPPER wick + small body + small lower wick + real size
-bearBody  = upperWick >= wickBodyMult * body
-bearClean = useOppFilter ? (lowerWick <= maxOppWickFrac * upperWick) : (upperWick > lowerWick)
-bearTail  = rng > 0 and upperWick >= minTailFrac * rng
-bearSize  = not useAtrFloor or na(atr) or upperWick >= atrMult * atr
-isShort   = detectShort and bearBody and bearClean and bearTail and bearSize
+bearBody   = upperWick >= wickBodyMult * body
+bearClean  = useOppFilter ? (lowerWick <= maxOppWickFrac * upperWick) : (upperWick > lowerWick)
+bearTail   = rng > 0 and upperWick >= minTailFrac * rng
+bearSize   = not useAtrFloor or na(atr) or upperWick >= atrMult * atr
+shapeShort = detectShort and bearBody and bearClean and bearTail and bearSize
+
+
+// -----------------------------------------------------------------------------
+//  STEP 2 — ROOM TO THE LEFT  (iteration 2)
+//  How far the prior `roomLookback` candles reached (EXCLUDING the trigger, hence
+//  the [1] shift). Both wick- and body-based references are computed every bar so
+//  the ta.* series stay consistent in v6; the toggle just selects one.
+// -----------------------------------------------------------------------------
+useBodies  = roomBoundary == "Bodies (open / close)"
+floorWick  = ta.lowest(low, roomLookback)[1]
+floorBody  = ta.lowest(math.min(open, close), roomLookback)[1]
+ceilWick   = ta.highest(high, roomLookback)[1]
+ceilBody   = ta.highest(math.max(open, close), roomLookback)[1]
+priorFloor = useBodies ? floorBody : floorWick   // lowest the last N candles reached
+priorCeil  = useBodies ? ceilBody  : ceilWick    // highest the last N candles reached
+
+// Fraction of the dominant wick that sits BEYOND the prior extreme (in clear space).
+//   hammer: how far the lower wick pokes below priorFloor, as a share of the wick.
+//   star  : how far the upper wick pokes above  priorCeil,  as a share of the wick.
+roomLongFrac  = lowerWick > 0 ? (priorFloor - low) / lowerWick : 0.0
+roomShortFrac = upperWick > 0 ? (high - priorCeil) / upperWick : 0.0
+roomLongOK    = not useRoomFilter or roomLongFrac  >= minRoomFrac
+roomShortOK   = not useRoomFilter or roomShortFrac >= minRoomFrac
+
+
+// -----------------------------------------------------------------------------
+//  STEP 3 — COMBINE  (shape + room) and classify rejects (shape but no room)
+// -----------------------------------------------------------------------------
+isLong   = shapeLong  and roomLongOK
+isShort  = shapeShort and roomShortOK
+rejLong  = shapeLong  and not roomLongOK
+rejShort = shapeShort and not roomShortOK
 
 // Only act on a candle once it is final (prevents live-bar repaint).
-confirmOk = not onlyConfirmed or barstate.isconfirmed
-drawLong  = isLong  and confirmOk
-drawShort = isShort and confirmOk
+confirmOk    = not onlyConfirmed or barstate.isconfirmed
+drawLong     = isLong   and confirmOk
+drawShort    = isShort  and confirmOk
+drawRejLong  = rejLong  and confirmOk and showRejected
+drawRejShort = rejShort and confirmOk and showRejected
 
 
 // -----------------------------------------------------------------------------
 //  DRAW THE BOXES
-//  top = high (upper edge), bottom = low (lower edge). With xloc.bar_index the
-//  x-coords are bar indices and snap to bar centres, so extending 1 bar each
-//  side wraps the single candle. max_boxes_count caps retained boxes at 500
-//  (oldest auto-deleted on very long histories).
+//  top = high (upper edge), bottom = low (lower edge). xloc.bar_index snaps to
+//  bar centres, so 1 bar each side wraps the candle. Passed = solid coloured box;
+//  rejected (no-room) = grey dashed box. max_boxes_count caps retained boxes at
+//  500 (oldest auto-deleted on long histories).
 // -----------------------------------------------------------------------------
-if drawLong
-    box.new(left = bar_index - boxExtend, top = high, right = bar_index + boxExtend, bottom = low, xloc = xloc.bar_index, border_color = longBorder, border_width = borderWidth, bgcolor = longFill)
+drawTriggerBox(color border, color fill, int bw, string style) =>
+    box.new(bar_index - boxExtend, high, bar_index + boxExtend, low, xloc = xloc.bar_index, border_color = border, border_width = bw, border_style = style, bgcolor = fill)
 
+if drawLong
+    drawTriggerBox(longBorder, longFill, borderWidth, line.style_solid)
 if drawShort
-    box.new(left = bar_index - boxExtend, top = high, right = bar_index + boxExtend, bottom = low, xloc = xloc.bar_index, border_color = shortBorder, border_width = borderWidth, bgcolor = shortFill)
+    drawTriggerBox(shortBorder, shortFill, borderWidth, line.style_solid)
+if drawRejLong
+    drawTriggerBox(rejBorder, rejFill, 1, line.style_dashed)
+if drawRejShort
+    drawTriggerBox(rejBorder, rejFill, 1, line.style_dashed)
