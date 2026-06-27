@@ -1,13 +1,19 @@
 //@version=6
-indicator("15M Naked Trading — Trigger Candles [Iter 2]", shorttitle = "Naked Triggers", overlay = true, max_boxes_count = 500)
+indicator("15M Naked Trading — Trigger Candles [Iter 3]", shorttitle = "Naked Triggers", overlay = true, max_boxes_count = 500, max_lines_count = 500)
 
 // =============================================================================
-//  15M NAKED TRADING STRATEGY  —  ITERATIONS 1 + 2
+//  15M NAKED TRADING STRATEGY  —  ITERATIONS 1 + 2 + 3
 //  -----------------------------------------------------------------------------
 //  Iter 1: IDENTIFY "trigger candles" (shape) and draw a box around each.
 //  Iter 2: filter those triggers by "ROOM TO THE LEFT" — only keep the ones whose
 //          rejection wick pokes into clear space (where the prior N candles have
 //          NOT traded), with at least half the wick in that clear space.
+//  Iter 3: replicate TradingView's LONG/SHORT POSITION tool on each confirmed
+//          signal — entry line at the trigger close, stop at the trigger Low
+//          (long) / High (short), target at a configurable R multiple (default
+//          20R), drawn as reward + risk zones. A past trade's zones extend only
+//          up to the bar where price first hit the stop or target; a still-open
+//          trade keeps the forward projection.
 //
 //  A trigger candle = a small-bodied candle with ONE dominant wick that is at
 //  least N times the size of the body.
@@ -18,7 +24,7 @@ indicator("15M Naked Trading — Trigger Candles [Iter 2]", shorttitle = "Naked 
 //        their extreme (low for a hammer / high for a star) by >= `minRoomFrac`
 //        of the wick's length. Rejected (no-room) triggers can be shown in grey.
 //
-//  NOT yet (later iterations): entries, targets/stops, alerts.
+//  NOT yet (later iterations): alerts, position sizing, backtest stats.
 //
 //  All thresholds are inputs so you can tune them on the chart.
 // =============================================================================
@@ -45,12 +51,25 @@ onlyConfirmed  = input.bool(true, "Only closed candles (no repaint)", group = GR
 // -----------------------------------------------------------------------------
 GRP_ROOM      = "Room to the Left"
 useRoomFilter = input.bool(true, "Require room to the left", group = GRP_ROOM, tooltip = "Only keep triggers whose rejection wick poked into clear space to the LEFT (where recent candles have not traded). Turn OFF to fall back to iteration-1 shape-only detection.")
-roomLookback  = input.int(5, "Room lookback (candles)", minval = 1, group = GRP_ROOM, tooltip = "How many candles to the left must be clear. Your rule of thumb is 5 — the wick must beat the extreme of the last 5 candles.")
+roomLookback  = input.int(78, "Room lookback (candles)", minval = 1, group = GRP_ROOM, tooltip = "How many candles to the left must be clear — the wick must beat the extreme of the last N candles. ~100 is a rough stand-in for '2 days' of 15M futures bars (true 2 trading days ≈ 180). Bump it up/down freely.")
 minRoomFrac   = input.float(0.5, "Min wick fraction in the room", minval = 0.0, maxval = 1.0, step = 0.05, group = GRP_ROOM, tooltip = "How much of the dominant wick must sit BEYOND the prior candles' extreme. 0.5 = at least half the wick is in clear space (your rule).")
 roomBoundary  = input.string("Bodies (open / close)", "Prior-candle boundary", options = ["Bodies (open / close)", "Wicks (high / low)"], group = GRP_ROOM, tooltip = "What counts as 'price has been here' to the left.\nBodies (default) = looser: only prior bodies (open/close) block room; prior wicks / stop-runs do NOT. Best for catching reversal flushes that probe below recent lows.\nWicks = strict: prior shadows also block room. Switch to this if too many triggers inside clearly congested zones are passing.")
 showRejected  = input.bool(true, "Show rejected (no-room) triggers", group = GRP_ROOM, tooltip = "Draw shape-valid triggers that FAILED the room filter as a muted grey dashed box, so you can eyeball the filter's decisions while testing. These also count toward the 500-box cap.")
 rejBorder     = input.color(color.new(color.gray, 35), "Rejected border / fill", inline = "rej", group = GRP_ROOM)
 rejFill       = input.color(color.new(color.gray, 90), "", inline = "rej", group = GRP_ROOM)
+
+
+// -----------------------------------------------------------------------------
+//  INPUTS — ENTRIES (Long / Short Position tool)
+// -----------------------------------------------------------------------------
+GRP_ENT     = "Entries (Long/Short Position Tool)"
+showEntries = input.bool(true, "Draw position tool", group = GRP_ENT, tooltip = "On every confirmed signal, draw a replica of TradingView's Long/Short Position tool: reward zone + risk zone sharing the entry line.")
+targetR     = input.float(20.0, "Target (R multiple)", minval = 0.1, step = 0.5, group = GRP_ENT, tooltip = "Take-profit distance as a multiple of risk. 20 = target sits 20x the stop distance from entry. NOTE: at 20R the reward zone is ~20x the risk tall; when it's in view TradingView's auto-scale stretches to fit it and compresses the candles. Lock the price scale (right-click axis), or lower this to ~3-5 to eyeball, then set back.")
+slBuffTicks = input.float(0.0, "Stop buffer (ticks)", minval = 0.0, step = 1.0, group = GRP_ENT, tooltip = "Extra ticks beyond the trigger candle's Low (long) / High (short) for the stop. 0 = stop exactly at the wick extreme, as specified.")
+projBars    = input.int(30, "Open position width (bars)", minval = 1, maxval = 400, group = GRP_ENT, tooltip = "How far right a STILL-OPEN position projects. Once a trade hits its stop or target, its right edge snaps back to that bar — so closed trades show their real duration and ignore this.")
+rewardCol   = input.color(color.new(color.teal, 82), "Reward / risk fill", inline = "ent", group = GRP_ENT)
+riskCol     = input.color(color.new(color.red, 85), "", inline = "ent", group = GRP_ENT)
+entryCol    = input.color(color.blue, "Entry line", group = GRP_ENT)
 
 
 // -----------------------------------------------------------------------------
@@ -154,3 +173,66 @@ if drawRejLong
     drawTriggerBox(rejBorder, rejFill, 1, line.style_dashed)
 if drawRejShort
     drawTriggerBox(rejBorder, rejFill, 1, line.style_dashed)
+
+
+// -----------------------------------------------------------------------------
+//  ENTRIES — LONG / SHORT POSITION TOOL replica  (iteration 3)
+//  Reproduces TradingView's Long/Short Position drawing tool: an entry line with
+//  a REWARD zone on the profit side and a RISK zone on the stop side. Drawn on
+//  every confirmed, room-passed signal (not on rejected/grey triggers).
+//    Entry = trigger candle close.
+//    Stop  = trigger Low (long) / High (short) +- a tick buffer.
+//    Target= entry +- targetR * risk.
+//  risk > 0 by construction (a valid pin has close > low / close < high; the
+//  buffer only widens the stop).
+//
+//  OPEN trades project forward `projBars`. Each bar we check every open trade
+//  against this bar's high/low: when price first touches the stop or target we
+//  snap the box's right edge back to that bar (so a closed trade spans exactly
+//  entry -> resolution) and stop tracking it.
+// -----------------------------------------------------------------------------
+REWARD_BORDER = color.new(color.teal, 45)
+RISK_BORDER   = color.new(color.red, 45)
+
+entryPx = close
+slLong  = low  - slBuffTicks * syminfo.mintick
+slShort = high + slBuffTicks * syminfo.mintick
+tpLong  = entryPx + targetR * (entryPx - slLong)
+tpShort = entryPx - targetR * (slShort - entryPx)
+
+// One pending trade: its zone boxes + entry line, and the levels to watch.
+type Position
+    bool dirLong
+    float sl
+    float tp
+    box  rew
+    box  rsk
+    line ln
+
+openPosition(bool dirLong, float entry, float sl, float tp) =>
+    int l = bar_index
+    int r = bar_index + projBars
+    box rew = box.new(l, dirLong ? tp : entry, r, dirLong ? entry : tp, xloc = xloc.bar_index, border_color = REWARD_BORDER, border_width = 1, bgcolor = rewardCol)
+    box rsk = box.new(l, dirLong ? entry : sl, r, dirLong ? sl : entry, xloc = xloc.bar_index, border_color = RISK_BORDER, border_width = 1, bgcolor = riskCol)
+    line ln = line.new(l, entry, r, entry, xloc = xloc.bar_index, color = entryCol, width = 2)
+    Position.new(dirLong, sl, tp, rew, rsk, ln)
+
+var array<Position> openPos = array.new<Position>()
+
+// 1) Resolution pass — test still-open trades against THIS bar; freeze + drop hits.
+//    Iterate high->low so array.remove() doesn't shift indices we still need.
+if array.size(openPos) > 0
+    for i = array.size(openPos) - 1 to 0
+        Position p = array.get(openPos, i)
+        bool hit = p.dirLong ? (high >= p.tp or low <= p.sl) : (low <= p.tp or high >= p.sl)
+        if hit
+            box.set_right(p.rew, bar_index)
+            box.set_right(p.rsk, bar_index)
+            line.set_x2(p.ln, bar_index)
+            array.remove(openPos, i)
+
+// 2) New signal — open a position that projects forward until it resolves.
+//    Pushed AFTER the resolution pass, so it is first tested on the next bar.
+if showEntries and (drawLong or drawShort)
+    bool dirLong = drawLong
+    array.push(openPos, openPosition(dirLong, entryPx, dirLong ? slLong : slShort, dirLong ? tpLong : tpShort))
